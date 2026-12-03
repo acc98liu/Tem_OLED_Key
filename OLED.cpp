@@ -534,56 +534,42 @@ void OLED_ClearArea(int16_t X, int16_t Y, uint8_t Width, uint8_t Height)
 	}
 }
 
-void OLED_MyClearArea(int16_t X, int16_t Y, uint8_t Width, uint8_t Height, uint8_t Radius) {
+void OLED_MyClearArea(int16_t X, int16_t Y, uint8_t Width, uint8_t Height, uint8_t Radius)
+{
     Y += OLED_YOff;
-    int16_t i, j;
-    int16_t X_end = X + Width;
-    int16_t Y_end = Y + Height;
+    int16_t x_end = X + Width;
+    int16_t y_end = Y + Height;
+    if (X >= 128 || Y >= 64 || x_end <= 0 || y_end <= 0)
+        return;
 
-    // 预计算边界，避免重复计算
-    int16_t left = X;
-    int16_t right = X_end;
-    int16_t top = Y;
-    int16_t bottom = Y_end;
+    int16_t y_start = (Y < 0) ? 0 : Y;
+    int16_t y_limit = (y_end > 64) ? 64 : y_end;
 
-    // 遍历指定区域
-    for (j = top; j < bottom; j++) {
-        for (i = left; i < right; i++) {
-            if (i >= 0 && i <= 127 && j >= 0 && j <= 63) { // 确保在屏幕范围内
-                // 计算点 (i, j) 到四个角的距离的平方
-                int16_t dx, dy;
+    uint8_t max_radius = (Width < Height) ? (Width >> 1) : (Height >> 1);
+    if (Radius > max_radius) Radius = max_radius;
 
-                // 左上角
-                dx = i - X;
-                dy = j - Y;
-                if (dx >= 0 && dx <= Radius && dy >= 0 && dy <= Radius && dx * dx + dy * dy < Radius * Radius) {
-                    continue; // 跳过左上角倒角区域
-                }
+    for (int16_t j = y_start; j < y_limit; j++)
+    {
+        int16_t dy = j - Y;
+        int16_t dy2 = (y_end - 1) - j;
+        uint8_t trim = 0;
+        if (Radius > 0)
+        {
+            if (dy < Radius)       trim = Radius - (uint8_t)dy;
+            else if (dy2 < Radius) trim = Radius - (uint8_t)dy2;
+        }
 
-                // 右上角
-                dx = i - (X_end - 1);
-                dy = j - Y;
-                if (dx >= 0 && dx <= Radius && dy >= 0 && dy <= Radius && dx * dx + dy * dy < Radius * Radius) {
-                    continue; // 跳过右上角倒角区域
-                }
+        int16_t x0 = X + trim;
+        int16_t x1 = x_end - trim;
+        if (x0 < 0) x0 = 0;
+        if (x1 > 128) x1 = 128;
+        if (x0 >= x1) continue;
 
-                // 左下角
-                dx = i - X;
-                dy = j - (Y_end - 1);
-                if (dx >= 0 && dx <= Radius && dy >= 0 && dy <= Radius && dx * dx + dy * dy < Radius * Radius) {
-                    continue; // 跳过左下角倒角区域
-                }
-
-                // 右下角
-                dx = i - (X_end - 1);
-                dy = j - (Y_end - 1);
-                if (dx >= 0 && dx <= Radius && dy >= 0 && dy <= Radius && dx * dx + dy * dy < Radius * Radius) {
-                    continue; // 跳过右下角倒角区域
-                }
-
-                // 如果点不在任何倒角区域内，则清零
-                OLED_DisplayBuf[j / 8][i] &= ~(0x01 << (j % 8));
-            }
+        uint8_t *row = OLED_DisplayBuf[j >> 3];
+        uint8_t invMask = (uint8_t)~(1u << (j & 7));
+        for (int16_t i = x0; i < x1; i++)
+        {
+            row[i] &= invMask;
         }
     }
 }
@@ -651,37 +637,34 @@ void OLED_MyReverseArea(int16_t X, int16_t Y, uint8_t Width, uint8_t Height, uin
     if (X >= 128 || Y >= 64 || x_end <= 0 || y_end <= 0)
         return;
 
-    // 限制在屏幕范围内
-    int16_t x_start = (X < 0) ? 0 : X;
     int16_t y_start = (Y < 0) ? 0 : Y;
-    int16_t x_limit = (x_end > 128) ? 128 : x_end;
     int16_t y_limit = (y_end > 64) ? 64 : y_end;
 
-    uint8_t max_radius = (Width < Height) ? Width / 2 : Height / 2;
+    uint8_t max_radius = (Width < Height) ? (Width >> 1) : (Height >> 1);
     if (Radius > max_radius) Radius = max_radius;
 
     for (int16_t j = y_start; j < y_limit; j++)
     {
-        for (int16_t i = x_start; i < x_limit; i++)
+        int16_t dy = j - Y;
+        int16_t dy2 = (y_end - 1) - j;
+        uint8_t trim = 0;
+        if (Radius > 0)
         {
-            if (Radius > 0)
-            {
-                int16_t dx = i - X;
-                int16_t dy = j - Y;
-                int16_t dx2 = Width - dx - 1;
-                int16_t dy2 = Height - dy - 1;
+            if (dy < Radius)       trim = Radius - (uint8_t)dy;
+            else if (dy2 < Radius) trim = Radius - (uint8_t)dy2;
+        }
 
-                // 四个圆角区域跳过
-                if ((dx < Radius && dy < Radius && dx + dy < Radius) ||
-                    (dx2 < Radius && dy < Radius && dx2 + dy < Radius) ||
-                    (dx < Radius && dy2 < Radius && dx + dy2 < Radius) ||
-                    (dx2 < Radius && dy2 < Radius && dx2 + dy2 < Radius))
-                {
-                    continue;
-                }
-            }
+        int16_t x0 = X + trim;
+        int16_t x1 = x_end - trim;
+        if (x0 < 0) x0 = 0;
+        if (x1 > 128) x1 = 128;
+        if (x0 >= x1) continue;
 
-            OLED_DisplayBuf[j / 8][i] ^= 0x01 << (j % 8);
+        uint8_t *row = OLED_DisplayBuf[j >> 3];
+        uint8_t mask = (uint8_t)(1u << (j & 7));
+        for (int16_t i = x0; i < x1; i++)
+        {
+            row[i] ^= mask;
         }
     }
 }

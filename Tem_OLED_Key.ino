@@ -9,8 +9,9 @@
  *           · 参数弹窗（Mode/Font/Frame）：左右短按改值，左键(KEY1)长按退出
  *           · 传感器弹窗（Sensors>>）：左右短按选传感器，右键长按切换使能，
  *             左键长按退出
- *           弹窗外形与进出动画照原 STM32 对话框：圆角反色框 + 内清，
- *           DialogMv 运动器从屏幕上方滑入/滑出（EasyUI_Dialog_Set 同款）。
+ *           弹窗照原 STM32 对话框的进出方式：DialogMv 运动器从屏幕上方
+ *           滑入/滑出（EasyUI_Dialog_Set 同款）；边框为 1 像素圆角线框，
+ *           参数值切换带左右滑动动画，传感器光标平滑滑动。
  *
  * 层间过渡（参考原 EasyUI_LAY1toLAY2 并按使用反馈调整）：
  *   单段无缝衔接——旧页向下滑动的同时新页紧贴其上方跟随滑入，两页交界
@@ -19,18 +20,8 @@
  *
  * 按键：KEY1单击=上/左 KEY2单击=下/右 KEY2长按=确定 KEY1长按=返回
  * 引脚：KEY1=D2 KEY2=D9（D3让给DHT11，见PinConfig.h）| OLED SDA=A4 SCL=A5
- *       DHT11=D3 PIR=D4 光敏=A0 LED 黄5/红6/蓝7/绿8
+ *       DHT11=D3 PIR=D4 光敏=A0 LED 黄5/红6/蓝7/绿8 有源蜂鸣器=D10
  * 说明：字库汉字表只有占位字模，故UI文字用英文。
- *
- * 工程结构：
- *   Tem_OLED_Key.ino  应用层：页面/列表/弹窗/过渡/待机/采样控制
- *   CubeAnim.cpp      方体动画：线框方体绘制 + 开机PD旋转动画
- *   ui_move.cpp       PD 运动器（原 Easy_UI 的 move 逻辑，Q12 定点）
- *   ProgressBar.cpp   列表滚动条（1维 P 运动器）
- *   OLED.cpp          SSD1306 软件I2C驱动（寄存器直写快速版）
- *   OLED_Data.cpp     字库（全部 PROGMEM）
- *   Key.cpp           双键扫描（单击/长按，20ms节拍）
- *   PinConfig.h       全部 GPIO 宏定义集中处，换接线只改这里
  */
 #include "DHT.h"
 #include "OLED.h"
@@ -59,6 +50,9 @@ static void ShowP(int16_t x, int16_t y, const char *ps, uint8_t font)
 const int pirPin   = 4;
 const int lightPin = A0;
 const int ledLight = 5, ledHeat = 6, ledCool = 7, ledHumAlarm = 8;
+const int buzzerPin = 10;             /* 有源蜂鸣器接 D10 */
+#define BUZZER_ON  HIGH               /* 若为低电平触发的3针模块，将 HIGH/LOW 互换 */
+#define BUZZER_OFF LOW
 
 /* ---------- 阈值（同 tem 原版） ---------- */
 const int   lightThresh = 400;
@@ -70,25 +64,29 @@ Mode runMode = NORMAL;
 
 uint8_t uiFont  = OLED_8X16;          /* 设置：字体大小 OLED_8X16(大) / OLED_6X8(小) */
 uint16_t frameMs = 40;                /* 设置：动画帧率 20ms=50FPS / 40ms=25FPS / 80ms=12FPS */
-bool enDHT = true, enPIR = true, enLight = true;   /* 设置：传感器启用开关 */
+bool enDHT = true, enPIR = true, enLight = true, enBuzzer = true;   /* 设置：传感器与蜂鸣器启用开关 */
 
 /* ---------- 传感器状态 ---------- */
-bool  hasPeople = false, pirReal = false;
+bool  hasPeople = false, pirReal = false, pirSeen = false;
 int   lightVal = 0;
 float temp = 0, hum = 0;
 bool  dhtOk = false;
 bool  outLight = false, outHeat = false, outCool = false, outHum = false;
 unsigned long lastMotionTime = 0;
 const unsigned long holdTime = 10000;
+bool  buzzerActive = false, prevPirRaw = false;
+unsigned long buzzerStartMs = 0;
+const unsigned long buzzerBeepMs = 1000;  /* 检测到人时蜂鸣器响 1 秒 */
 
 /* ---------- 页面状态 ---------- */
 Page page = PG_BOOT;                         /* 开机先播方体动画，结束后衔接进总览 */
 int8_t pageIndex[6] = {0, 0, 0, 0, 0, 0};    /* 每页各自记住光标位置 */
 uint8_t detSel = 0;                          /* 详情页：0=DHT11 1=光敏 2=PIR */
 
+/* 开机动画方体角度 BOOT_A0/BOOT_A1 定义在 CubeAnim.h */
 
 /* ---------- 待机 ----------
- * 无按键操作达到设定间隔 -> 经页面过渡动画进入待机页：同一方体匀速慢转
+ * 无按键操作达到设定间隔 -> 经页面过渡动画进入待机页：3D 双环标志匀速慢转
  * （36°/s，10 秒一圈，起始姿态/方向与开机动画一致）；任意按键经同样的
  * 过渡动画退出，回到进入前的页面。设置项 Standby：5s/10s/30s/OFF，
  * 默认 10s；OFF 表示无待机状态。 */
@@ -97,7 +95,7 @@ static const uint16_t standbyMsTab[3] = {5000, 10000, 30000};
 static unsigned long lastActMs = 0;          /* 最近一次按键操作的时刻 */
 static Page standbyReturn = PG_OVERVIEW;     /* 待机前所在页，退出时回到这里 */
 static unsigned long standbyStartMs = 0;     /* 进入待机的时刻（算旋转角用） */
-static float standbyAngle = BOOT_A0;         /* 待机方体当前角 */
+static float standbyAngle = BOOT_A0;         /* 待机动画当前角 */
 
 static void standbyText(char *buf, uint8_t n)
 {
@@ -303,12 +301,13 @@ static void drawDetail(void)
     ShowP(0, 56, PSTR("BACK: Menu"), OLED_6X8);
 }
 
+
 static void drawPage(Page p)
 {
     if (isListPage(p)) drawList(p);
     else if (p == PG_OVERVIEW) drawOverview();
-    else if (p == PG_BOOT) DrawCube(BOOT_A1);   /* 衔接动画期间：方体停在结束姿态 */
-    else if (p == PG_STANDBY) DrawCube(standbyAngle);   /* 待机页：方体匀速慢转 */
+    else if (p == PG_BOOT) { DrawCubeEx(BOOT_A1, 24, 16); DrawBootCredit(0); } /* 衔接动画期间：与开机终帧一致 */
+    else if (p == PG_STANDBY) { DrawMastercard3D(standbyAngle, 25); ShowP(22, 55, PSTR("Design by X__X"), OLED_6X8); } /* 待机页：放大厚体3D万事达匀速慢转 */
     else drawDetail();
 }
 
@@ -347,18 +346,34 @@ static void transTick(void)              /* 20ms 节拍调用 */
 enum PopKind {POP_NONE, POP_PARAM, POP_SENSORS};
 static uint8_t popKind = POP_NONE;
 static uint8_t popParam = 0;             /* 参数弹窗：0=Mode 1=Font 2=Frame 3=Standby */
-static uint8_t popSel = 0;               /* 传感器弹窗：选中的传感器 0=DHT11 1=PIR 2=Light */
+static uint8_t popSel = 0;               /* 传感器弹窗：0=DHT11 1=PIR 2=Light 3=Buzzer */
 static uint8_t popClosing = 0;
-Move8_t DialogMv;
+static const char *popOldVal = NULL;     /* 参数弹窗切换动画：旧值 PROGMEM 指针 */
+static int8_t popDir = 1;                /* 参数弹窗切换方向：+1=右进左出 -1=左进右出 */
+Move8_t DialogMv, PopCurMv;              /* PopCurMv 复用：参数弹窗管X滑动，传感器弹窗管Y光标 */
 static int16_t dlgW, dlgH, dlgX, dlgCenterY;
+
+static const char *paramValStr(uint8_t p)
+{
+    if (p == 0) return runMode == NORMAL ? PSTR("NORMAL") : (runMode == FORCE_PEOPLE ? PSTR("FORCE-P") : PSTR("FORCE-N"));
+    if (p == 1) return (uiFont == OLED_8X16) ? PSTR("LARGE") : PSTR("SMALL");
+    if (p == 2) return frameMs == 20 ? PSTR("50FPS") : (frameMs == 40 ? PSTR("25FPS") : PSTR("12FPS"));
+    return standbySel == 0 ? PSTR("5s") : standbySel == 1 ? PSTR("10s") : standbySel == 2 ? PSTR("30s") : PSTR("OFF");
+}
 
 static void popupOpen(uint8_t kind, uint8_t param)
 {
     popKind = kind;
     popParam = param;
     popClosing = 0;
-    if (kind == POP_PARAM) { dlgW = 104; dlgH = 34; }
-    else                   { dlgW = 104; dlgH = 46; }
+    popOldVal = NULL;
+    if (kind == POP_PARAM) {
+        dlgW = 104; dlgH = 34;
+        move8_init(&PopCurMv, 0, 0, UI_KP * 2, UI_KI, UI_KD);
+    } else {
+        dlgW = 104; dlgH = 56;
+        move8_init(&PopCurMv, 0, (int16_t)popSel * 10, UI_KP * 2, UI_KI, UI_KD);
+    }
     dlgX = (128 - dlgW) / 2;
     dlgCenterY = (64 - dlgH) / 2;
     move8_init(&DialogMv, 0, -dlgH, UI_KP * 2, UI_KI, UI_KD);
@@ -376,8 +391,18 @@ static void popupTick(void)              /* 20ms 节拍调用 */
 {
     if (popKind == POP_NONE) return;
     move8_run(&DialogMv);
+    move8_run(&PopCurMv);
+    if (popKind == POP_PARAM && PopCurMv.x_now == 0) popOldVal = NULL;
     int16_t y; move8_get(&DialogMv, NULL, &y);
-    if (popClosing && y <= -dlgH + 8) popKind = POP_NONE;
+    if (popClosing && y <= -dlgH + 8) { popKind = POP_NONE; popOldVal = NULL; }
+}
+
+static bool popupAnimating(void)
+{
+    if (popKind == POP_NONE) return false;
+    return popClosing || !move8_arrived(&DialogMv)
+        || (PopCurMv.x_now != PopCurMv.x_tar)
+        || (PopCurMv.y_now != PopCurMv.y_tar);
 }
 
 /* 在弹窗框内水平居中显示一行 PROGMEM 文字 */
@@ -389,38 +414,87 @@ static void dlgTextC(int16_t y, const char *ps, uint8_t font)
     OLED_ShowString(dlgX + (dlgW - w) / 2, y, b, font);
 }
 
+/* 在弹窗内部裁剪绘制居中 8x16 PROGMEM 文字（用于参数左右滚动切换，绝不穿出弹窗边框） */
+static void dlgText8x16Clipped(int16_t xOff, int16_t y, const char *ps)
+{
+    char b[16];
+    strncpy_P(b, ps, sizeof(b) - 1); b[sizeof(b) - 1] = '\0';
+    int16_t len = (int16_t)strlen(b);
+    int16_t x0 = dlgX + (dlgW - len * 8) / 2 + xOff;
+    int16_t minX = dlgX + 2, maxX = dlgX + dlgW - 3;
+    int16_t y0 = y + OLED_YOff;
+
+    for (int16_t ci = 0; ci < len; ci++) {
+        uint8_t ch = (uint8_t)b[ci];
+        if (ch < ' ' || ch > '~') ch = ' ';
+        int16_t cx = x0 + ci * 8;
+        if (cx + 7 < minX || cx > maxX) continue;
+        const uint8_t *glyph = OLED_F8x16[ch - ' '];
+        for (uint8_t col = 0; col < 8; col++) {
+            int16_t px = cx + col;
+            if (px < minX || px > maxX || px < 0 || px > 127) continue;
+            uint8_t hi = pgm_read_byte(&glyph[col]);
+            uint8_t lo = pgm_read_byte(&glyph[col + 8]);
+            for (uint8_t bit = 0; bit < 8; bit++) {
+                if (hi & (1u << bit)) {
+                    int16_t py = y0 + bit;
+                    if (py >= 0 && py <= 63) OLED_DisplayBuf[py >> 3][px] |= (uint8_t)(1u << (py & 7));
+                }
+                if (lo & (1u << bit)) {
+                    int16_t py = y0 + 8 + bit;
+                    if (py >= 0 && py <= 63) OLED_DisplayBuf[py >> 3][px] |= (uint8_t)(1u << (py & 7));
+                }
+            }
+        }
+    }
+}
+
 static void drawDialog(void)
 {
     int16_t y; move8_get(&DialogMv, NULL, &y);
-    /* 原 EasyUI_DrawDialog 画法：整框反色 -> 内清 -> 内容 */
-    OLED_MyReverseArea(dlgX, y, (uint8_t)dlgW, (uint8_t)dlgH, 2);
-    OLED_MyClearArea(dlgX + 1, y + 1, (uint8_t)(dlgW - 2), (uint8_t)(dlgH - 2), 2);
+    /* 高速圆角弹窗框：直接清黑底框 + 只画 1 像素白色圆角边框（避免整块反色再清空的无效像素计算） */
+    OLED_MyClearArea(dlgX, y, (uint8_t)dlgW, (uint8_t)dlgH, 2);
+    OLED_DrawLine(dlgX + 2, y, dlgX + dlgW - 3, y);
+    OLED_DrawLine(dlgX + 2, y + dlgH - 1, dlgX + dlgW - 3, y + dlgH - 1);
+    OLED_DrawLine(dlgX, y + 2, dlgX, y + dlgH - 3);
+    OLED_DrawLine(dlgX + dlgW - 1, y + 2, dlgX + dlgW - 1, y + dlgH - 3);
+    OLED_DrawPoint(dlgX + 1, y + 1);
+    OLED_DrawPoint(dlgX + dlgW - 2, y + 1);
+    OLED_DrawPoint(dlgX + 1, y + dlgH - 2);
+    OLED_DrawPoint(dlgX + dlgW - 2, y + dlgH - 2);
 
     if (popKind == POP_PARAM) {
         const char *nm = popParam == 0 ? PSTR("Mode") : popParam == 1 ? PSTR("Font") : popParam == 2 ? PSTR("Frame") : PSTR("Standby");
-        const char *vl = popParam == 0 ? (runMode == NORMAL ? PSTR("NORMAL") : (runMode == FORCE_PEOPLE ? PSTR("FORCE-P") : PSTR("FORCE-N")))
-                       : popParam == 1 ? (uiFont == OLED_8X16 ? PSTR("LARGE") : PSTR("SMALL"))
-                       : popParam == 2 ? (frameMs == 20 ? PSTR("50FPS") : (frameMs == 40 ? PSTR("25FPS") : PSTR("12FPS")))
-                       : (standbySel == 0 ? PSTR("5s") : standbySel == 1 ? PSTR("10s") : standbySel == 2 ? PSTR("30s") : PSTR("OFF"));
+        const char *vl = paramValStr(popParam);
         dlgTextC(y + 4, nm, OLED_6X8);
-        dlgTextC(y + 14, vl, OLED_8X16);
+        int16_t dx; move8_get(&PopCurMv, &dx, NULL);
+        if (popOldVal != NULL && dx != 0) {
+            dlgText8x16Clipped(dx - (int16_t)popDir * 84, y + 14, popOldVal);
+            dlgText8x16Clipped(dx, y + 14, vl);
+        } else {
+            dlgTextC(y + 14, vl, OLED_8X16);
+        }
     } else { /* POP_SENSORS */
         dlgTextC(y + 3, PSTR("Sensors"), OLED_6X8);
         char buf[20];
-        for (uint8_t i = 0; i < 3; i++) {
+        for (uint8_t i = 0; i < 4; i++) {
             if (i == 0) snprintf_P(buf, sizeof(buf), PSTR("DHT11 : %s"), enDHT ? "ON" : "OFF");
             else if (i == 1) snprintf_P(buf, sizeof(buf), PSTR("PIR   : %s"), enPIR ? "ON" : "OFF");
-            else snprintf_P(buf, sizeof(buf), PSTR("Light : %s"), enLight ? "ON" : "OFF");
+            else if (i == 2) snprintf_P(buf, sizeof(buf), PSTR("Light : %s"), enLight ? "ON" : "OFF");
+            else snprintf_P(buf, sizeof(buf), PSTR("Buzzer: %s"), enBuzzer ? "ON" : "OFF");
             OLED_ShowString(dlgX + 10, y + 14 + (int16_t)i * 10, buf, OLED_6X8);
         }
-        /* 选中行反色（与列表光标同款，文字画完后再反色整行） */
-        OLED_MyReverseArea(dlgX + 4, y + 13 + (int16_t)popSel * 10, (uint8_t)(dlgW - 8), 10, 2);
+        /* 选中行反色（由 PopCurMv 平滑驱动上下滑动） */
+        int16_t cy; move8_get(&PopCurMv, NULL, &cy);
+        OLED_MyReverseArea(dlgX + 4, y + 13 + cy, (uint8_t)(dlgW - 8), 10, 2);
     }
 }
 
 /* 参数值调整：dir>0 向下/向右（下一个），dir<0 上一个 */
 static void adjustParam(int8_t dir)
 {
+    popOldVal = paramValStr(popParam);
+    popDir = (dir > 0) ? 1 : -1;
     if (popParam == 0) {                 /* Mode：三态循环 */
         int8_t m = (int8_t)runMode + dir;
         if (m > 2) m = 0; if (m < 0) m = 2;
@@ -437,6 +511,8 @@ static void adjustParam(int8_t dir)
         standbySel = (uint8_t)s;
         lastActMs = millis();            /* 改完设置重新计时，避免立即触发 */
     }
+    move8_init(&PopCurMv, (int16_t)popDir * 84, 0, UI_KP * 2, UI_KI, UI_KD);
+    move8_set(&PopCurMv, 0, 0);
 }
 
 static void popupKeys(void)
@@ -455,14 +531,15 @@ static void popupKeys(void)
         if (KeyState[0] == KEY_CLICK) { KeyState[0] = KEY_RELEASE; adjustParam(-1); }
         if (KeyState[1] == KEY_CLICK) { KeyState[1] = KEY_RELEASE; adjustParam(+1); }
         if (KeyState[1] == KEY_LONG)  { KeyState[1] = KEY_RELEASE; }  /* 参数弹窗里右长按无动作 */
-    } else { /* POP_SENSORS：短按选传感器，右长按切换使能（阈值立即触发） */
-        if (KeyState[0] == KEY_CLICK) { KeyState[0] = KEY_RELEASE; popSel = (popSel + 2) % 3; }
-        if (KeyState[1] == KEY_CLICK) { KeyState[1] = KEY_RELEASE; popSel = (popSel + 1) % 3; }
+    } else { /* POP_SENSORS：短按选传感器/蜂鸣器，右长按切换使能（阈值立即触发） */
+        if (KeyState[0] == KEY_CLICK) { KeyState[0] = KEY_RELEASE; popSel = (popSel + 3) % 4; move8_set(&PopCurMv, 0, (int16_t)popSel * 10); }
+        if (KeyState[1] == KEY_CLICK) { KeyState[1] = KEY_RELEASE; popSel = (popSel + 1) % 4; move8_set(&PopCurMv, 0, (int16_t)popSel * 10); }
         if (KeyState[1] == KEY_LONG) {
             KeyState[1] = KEY_RELEASE;
             if (popSel == 0) enDHT = !enDHT;
             else if (popSel == 1) enPIR = !enPIR;
-            else enLight = !enLight;
+            else if (popSel == 2) enLight = !enLight;
+            else enBuzzer = !enBuzzer;
         }
     }
 }
@@ -578,8 +655,11 @@ static void standbyTick(void)
 /* ---------- 采样 + 控制（需求图逻辑，叠加传感器开关） ---------- */
 static void SampleAndControl(void)
 {
-    if (enPIR && digitalRead(pirPin) == HIGH) lastMotionTime = millis();
-    pirReal = enPIR && ((millis() - lastMotionTime) < holdTime);
+    if (enPIR && digitalRead(pirPin) == HIGH) {
+        lastMotionTime = millis();
+        pirSeen = true;
+    }
+    pirReal = enPIR && pirSeen && ((millis() - lastMotionTime) < holdTime);
     lightVal = enLight ? analogRead(lightPin) : 0;
 
     if (enDHT) {
@@ -613,6 +693,23 @@ static void SampleAndControl(void)
     Serial.print(F(" | 湿度：")); Serial.println(enDHT && dhtOk ? hum : NAN);
 }
 
+static void buzzerTick(unsigned long now)
+{
+    bool allowBuzzer = enPIR && enBuzzer && (runMode != FORCE_NOPEOPLE);
+    bool pirPinHigh = (digitalRead(pirPin) == HIGH);
+    if (allowBuzzer && pirPinHigh && !prevPirRaw) {   /* PIR 实时检测到人（低->高）立刻响 1 秒；FORCE-N 或关闭蜂鸣器时静音 */
+        buzzerActive = true;
+        buzzerStartMs = now;
+        digitalWrite(buzzerPin, BUZZER_ON);
+    }
+    prevPirRaw = pirPinHigh;
+
+    if (buzzerActive && (!allowBuzzer || (now - buzzerStartMs >= buzzerBeepMs))) {
+        buzzerActive = false;
+        digitalWrite(buzzerPin, BUZZER_OFF);
+    }
+}
+
 void setup()
 {
     Serial.begin(9600);
@@ -622,13 +719,16 @@ void setup()
     pinMode(ledHeat, OUTPUT);
     pinMode(ledCool, OUTPUT);
     pinMode(ledHumAlarm, OUTPUT);
+    pinMode(buzzerPin, OUTPUT);
+    digitalWrite(buzzerPin, BUZZER_OFF);
 
     Key_Init();
     OLED_Init();
-    BootAnim();                      /* 开机动画：方体旋转 195°，约 1 秒 */
+    BootAnim();                      /* 开机动画：方体旋转 195° + 字幕幕布，约 2 秒 */
     switchPage(PG_OVERVIEW);         /* 衔接动画：方体滑出、总览滑入（与页面切换一致） */
     ProgressBar_Init(&BarV, 1000, PROGMODE_VERT);
     SampleAndControl();
+    prevPirRaw = enPIR && (digitalRead(pirPin) == HIGH);
     lastActMs = millis();            /* 待机计时从开机完成开始 */
 }
 
@@ -640,18 +740,20 @@ void loop()
     Key_Tick();
     HandleKeys();
     standbyTick();
+    buzzerTick(now);
 
     if (now - lastTick >= 20) {              /* 运动节拍 20ms（原框架TIM2节拍） */
         lastTick = now;
         transTick();                         /* 层间过渡推进 */
+        popupTick();                         /* 弹窗推进与 20ms 节拍同步，不受帧率拖慢 */
         if (isListPage(page) && !transActive) listTick();
     }
-    if (now - lastFrame >= frameMs) {        /* 绘制帧率（设置项） */
+    uint16_t curFrameMs = (transActive || popupAnimating()) ? 20 : frameMs;
+    if (now - lastFrame >= curFrameMs) {     /* 滑动动画期间满帧(50FPS)，静止时按设置帧率 */
         lastFrame = now;
-        popupTick();                         /* 弹窗推进与帧率同步：每画一帧推进一步 */
         drawFrame();
     }
-    if (now - lastSample >= 500) {           /* 传感器采样 500ms */
+    if (!transActive && !popupAnimating() && (now - lastSample >= 500)) { /* 传感器采样 500ms（避开滑动瞬间防DHT卡顿） */
         lastSample = now;
         SampleAndControl();
     }
