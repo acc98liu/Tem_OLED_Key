@@ -1,5 +1,7 @@
 # Tem_OLED_Key
 
+> 📦 本工程已收录进 OLED 工程合集 [EasyUI_OLED](https://github.com/acc98liu/EasyUI_OLED/tree/main/arduino-tem-oled-key)（STM32 原型 + Arduino 移植 + 纯 C 库一棵树）；本仓库保留原始历史。
+
 Arduino Uno R3 教室环境监测控制器：DHT11 温湿度 + PIR 人体红外 + 光敏检测，
 四路 LED 输出（照明 / 加热 / 制冷 / 湿度报警）+ 有源蜂鸣器提示，配一套带
 完整动画系统的 SSD1306 字符 UI——三层页面、PD 运动动画、线框方体开机
